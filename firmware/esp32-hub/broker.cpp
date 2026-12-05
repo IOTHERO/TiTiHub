@@ -412,12 +412,26 @@ static bool commandExpired(const String &payload) {
   return t > 0 && (long long)nowUtc() > t;
 }
 
+// The server and the phone learn a command was not carried out. Without this a full queue
+// or an expiry looks like a command that is still in progress.
+static void failCommand(const String &moduleId, const String &cid, const char *error) {
+  if (!moduleId.length() || !cid.length()) return;
+  JsonDocument a;
+  a["command_id"] = cid;
+  a["status"] = "failed";
+  a["error"] = error;
+  String out;
+  serializeJson(a, out);
+  cloudEnvelope(moduleId, "ack", out);
+}
+
 // 1 = handed to the module (or already was), 0 = module path is down, -1 = dropped or the bus failed.
 static int trySendCommand(Module &m, const String &payload, const String &cid) {
   if (alreadyDelivered(cid)) return 1;
   if (commandExpired(payload)) {
     hlog(1, "command %s for %s expired", cid.c_str(), m.id.c_str());
     rememberCommand(cid);
+    failCommand(m.id, cid, "expired");
     return -1;
   }
   if (m.rtu) {
@@ -441,7 +455,11 @@ static void holdCommand(const String &moduleId, const String &payload, const Str
   if (cid.length()) {
     for (auto &q : cmdBox) if (q.cid == cid) return;
   }
-  if (cmdBox.size() >= 64) cmdBox.pop_front();
+  if (cmdBox.size() >= 64) {
+    failCommand(cmdBox.front().moduleId, cmdBox.front().cid, "queue_full");
+    rememberCommand(cmdBox.front().cid);
+    cmdBox.pop_front();
+  }
   cmdBox.push_back({moduleId, payload, cid});
 }
 
@@ -467,6 +485,7 @@ static void dropExpiredCommands() {
     if (!commandExpired(cmdBox[i].payload)) { i++; continue; }
     hlog(1, "command %s expired while waiting", cmdBox[i].cid.c_str());
     rememberCommand(cmdBox[i].cid);
+    failCommand(cmdBox[i].moduleId, cmdBox[i].cid, "expired");
     cmdBox.erase(cmdBox.begin() + i);
   }
 }
@@ -574,6 +593,7 @@ String modulesStateJson() {
     o["alias"] = m.alias;
     o["secretSet"] = m.secret.length() > 0 || m.secretHash.length() > 0;
     if (m.rtu) o["rtu"] = m.rtu;
+    o["kind"] = m.input ? "input" : "relay";
     o["online"] = m.online;
     o["age_s"] = m.lastSeenMs ? (long)((now - m.lastSeenMs) / 1000) : -1;
     o["addr"] = m.addr;
